@@ -1,0 +1,25 @@
+# Kaggle downloads and local credentials
+/data/
+.kaggle/
+kaggle.json
+access_token
+.env
+.env.*
+!.env.example
+
+# Python and local tools
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.venv/
+.vscode/
+.idea/
+.DS_Store
+
+# Training artifacts
+/outputs/
+/checkpoints/
+/runs/
+*.pt
+*.pth

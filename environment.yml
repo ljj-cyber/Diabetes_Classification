@@ -1,0 +1,12 @@
+name: diabetes
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - kagglehub==1.0.3
+      - numpy==2.4.6
+      - pandas==3.1.2
+      - pillow==13.0.0
+      - matplotlib==3.11.2
+      - scikit-learn==1.9.1
+      - tqdm==4.70.2
