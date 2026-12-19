@@ -27,19 +27,34 @@ CSV 的 `id_code` 包含文件扩展名。测试集提交样例中的分级是�
 
 ## 训练眼底分级模型
 
-准备好上述数据后，在仓库根目录创建训练环境。示例使用一张 GPU，按实际分配设置 `CUDA_VISIBLE_DEVICES`。
+在仓库根目录使用 [训练环境](environment-train.yml)。所有实验命令中的 GPU 编号均为示例，请替换为实际分配的卡。项目根目录放在数据盘时，下面的设置也将预训练权重放在数据盘。本机临时目录只用于进程通信。
 
 ```bash
 conda env create -f environment-train.yml
 conda activate diabetes-train
-CUDA_VISIBLE_DEVICES=0 TMPDIR=/tmp TORCH_HOME="$PWD/data/torch" python -u train.py --epochs 20 --fold 0 --batch-size 16 \
-  --workers 8 --output outputs/coral_fold0
+export TORCH_HOME="$PWD/data/torch"
+export TMPDIR=/tmp
+python prepare.py --size 384 --workers 8
+CUDA_VISIBLE_DEVICES=0 python train.py --config configs/base.json \
+  --head dual --labels soft --lr 0.0001 --output outputs/my_dual
 ```
 
-默认使用 torchvision 的 EfficientNet-B0 ImageNet 权重。可用 `--weights /path/to/b0.pth` 显式提供 torchvision 原始权重，或用 `--weights none` 随机初始化。每次训练请指定独立输出目录。
+- [模型工厂](model_factory.py) 支持 EfficientNet-B0/B2/B3、ResNet18/50、ConvNeXt-Tiny/Small。用 `--backbone resnet18` 切换主干。新增结构可复制 [插件示例](models/example_cnn.py)，无需修改训练循环。
+- [默认配置](configs/base.json) 可按实验复制。命令行覆盖 JSON，参数名中的下划线在命令行写成短横线。用 `python train.py --help` 查看完整参数。
+- 默认只用 train 和 tune，按 tune 的最佳 QWK 保存权重。第一次运行自动重建并验证缺失的固定清单。只有显式传入 `--fold 0` 到 `--fold 4` 才走旧五折训练及测试预测流程。
+- `data/rgb_v1_384/` 保存 384 像素 RGB 缓存。更换输入图像后应移走对应缓存。各尺寸建议先单独预处理一次，再启动多卡搜索。
+- 单次训练目录必须是新目录，省略 `--output` 时自动生成。测试预测只写本地文件。
 
-在这台服务器上，使用本机临时目录存放多进程通信文件，避免在 NFS 目录清理套接字时出现 `Device or resource busy`。原图、预处理缓存、预训练权重和训练结果均保存在数据盘。
+## 批量调参与模型复核
 
-- 首次运行会裁去外围黑边、等比缩放并补边，将 384×384 RGB 数据和文件哈希缓存到 `data/rgb_v1_384/`，约 1.6 GB。也可先单独执行 `python prepare.py --workers 8`。原图变更后先移走旧缓存。
-- 五折按训练图像 SHA-256 分组并按等级分层。每轮每个训练组只取一张图，四个 CORAL 目标分别是组内等级高于 0、1、2、3 的比例。验证保留每行原标签。该分组仅识别文件完全相同的图像。
-- 输出目录中，`folds.csv` 记录折号，`config.json` 记录参数，`metrics.jsonl` 每轮追加验证指标。按本地二次加权 Kappa（QWK）选出 `best.pt` 和对应的 `validation.csv`。最后读取最佳权重生成 733 行 `submission.csv`，仅写入本地。
+[本轮选型报告](docs/SEARCH_RESULTS.md) 汇总了四个主干、三种预测头和两种标签的对照结果。[逐次训练表](docs/SEARCH_RUNS.csv) 可按实验编号查询超参数和指标。
+
+```bash
+python tune.py configs/b1.json --dry-run
+python tune.py configs/b1.json --devices 0 1 --output outputs/B1
+python evaluate.py --run outputs/my_dual --split test
+```
+
+第一条仅打印 18 组参数。第二条在两张卡上各启动一个独立训练进程，自动领取剩余任务。第三条从单次示例的最佳权重生成提交文件。正式实验应替换为选定的运行目录。
+
+参阅 [队友开发与调参指南](docs/TRAINING.md) 了解怎样添加模型、认领部分实验、调整搜索范围、汇总多种子结果和锁定后复核。

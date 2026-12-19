@@ -1,0 +1,9 @@
+{
+  "base": "base.json",
+  "prefix": "B2",
+  "grid": {
+    "seed": [43, 44],
+    "head": ["ce", "coral", "dual"],
+    "labels": ["hard", "soft"]
+  }
+}

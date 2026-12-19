@@ -1,0 +1,9 @@
+{
+  "base": "base.json",
+  "prefix": "B1",
+  "grid": {
+    "backbone": ["resnet18", "efficientnet_b0", "convnext_tiny", "convnext_small"],
+    "head": ["ce", "coral", "dual"],
+    "labels": ["hard", "soft"]
+  }
+}

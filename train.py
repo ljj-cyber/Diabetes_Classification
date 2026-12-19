@@ -1,201 +1,120 @@
-"""EfficientNet-B0 with a rank-consistent ordinal head on grouped APTOS folds."""
-import argparse
-import csv
+"""Train one configuration. Use tune.py to schedule grids and evaluate.py after selection."""
+
+import hashlib
 import json
-import math
 import random
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
-from sklearn.metrics import cohen_kappa_score, confusion_matrix, f1_score
-from sklearn.model_selection import StratifiedGroupKFold
 import torch
-from torch import nn
-from torch.nn import functional as F
-from torch.utils.data import DataLoader, Dataset
-from torchvision import transforms as T
-from torchvision.models import EfficientNet_B0_Weights, efficientnet_b0
+import torchvision
 
+from config import parse_run, write_json
+from dataset import make_loader
+from engine import Engine, make_optimizer
+from metrics import save_submission, score, write_rows
+from model_factory import build_model
+from objectives import cumulative
 from prepare import prepare
+from splits import split_records, training_targets
 
 
-def save_csv(path, header, rows):
-    with path.open("w", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(header)
-        writer.writerows(rows)
+def run(cfg, output, device_name):
+    start = time.monotonic()
+    device = torch.device(device_name)
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("Select an available CUDA device or pass --device cpu")
+        torch.cuda.reset_peak_memory_stats()
+    random.seed(cfg.seed)
+    np.random.seed(cfg.seed)
+    torch.manual_seed(cfg.seed)
+    if output is None:
+        output = (
+            Path("outputs") / f"{cfg.backbone}_{cfg.head}_{datetime.now(timezone.utc):%Y%m%d_%H%M%S_%f}"
+        )
+    output.mkdir(exist_ok=False, parents=True)
+    write_json(output / "config.json", cfg.to_dict())
+    print("Output", output, "Config", cfg, flush=True)
 
+    pixels, rows, test = prepare(cfg.size, cfg.workers)
+    records = split_records(rows, cfg)
+    write_rows(output / "folds.csv", records)
+    split_hash = hashlib.sha256((output / "folds.csv").read_bytes()).hexdigest()
+    train, targets = training_targets(records, cfg.labels)
+    val = [i for i, r in enumerate(records) if r["split"] == "tune"]
+    val_rows = [records[i] for i in val]
+    train_loader = make_loader(cfg, device, pixels, train, targets)
+    val_loader = make_loader(cfg, device, pixels, val)
+    prior = cumulative(torch.from_numpy(targets)).mean(0)
+    engine = Engine(build_model(cfg, prior), device)
+    optimizer = make_optimizer(engine.model, cfg)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, cfg.epochs)
+    info = {
+        "device": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
+        "torch": str(torch.__version__),
+        "torchvision": str(torchvision.__version__),
+        "bf16": engine.amp,
+        "train_groups": len(train),
+        "validation_rows": len(val),
+        "parameters": sum(p.numel() for p in engine.model.parameters()),
+        "split_sha256": split_hash,
+    }
+    root = Path(__file__).resolve().parent
+    sources = sorted([*root.glob("*.py"), *(root / "models").glob("*.py")])
+    info["code_sha256"] = {
+        str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources
+    }
+    write_json(output / "run.json", info)
+    print({key: value for key, value in info.items() if key != "code_sha256"}, flush=True)
 
-def split_groups(rows, fold, seed, output):
-    labels = np.array([int(r["diagnosis"]) for r in rows])
-    hashes = np.array([r["sha256"] for r in rows])
-    folds = np.empty(len(rows), dtype=int)
-    splitter = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=seed)
-    for k, (_, val) in enumerate(splitter.split(labels, labels, groups=hashes)):
-        folds[val] = k
-    save_csv(output / "folds.csv", ["id_code", "sha256", "diagnosis", "fold"],
-             ((r["id_code"], r["sha256"], r["diagnosis"], k) for r, k in zip(rows, folds)))
-
-    val = np.flatnonzero(folds == fold)
-    groups = {}
-    for i in np.flatnonzero(folds != fold):
-        groups.setdefault(hashes[i], []).append(i)
-    if set(groups).intersection(hashes[val]):
-        raise ValueError("Duplicate leakage across folds")
-    # P(Y > k | image) averaged only over the training group's annotations.
-    train = [ids[0] for ids in groups.values()]
-    targets = np.array([(labels[ids, None] > np.arange(4)).mean(0)
-                        for ids in groups.values()], dtype=np.float32)
-    return train, targets, val, labels[val]
-
-
-class Retina(Dataset):
-    def __init__(self, pixels, indices, targets=None):
-        self.pixels = pixels
-        self.indices = indices
-        self.targets = targets
-        self.augment = T.Compose([
-            T.RandomHorizontalFlip(),
-            T.RandomRotation(12, interpolation=T.InterpolationMode.BILINEAR),
-            T.ColorJitter(brightness=0.1),
-        ])
-
-    def __len__(self):
-        return len(self.indices)
-
-    def __getitem__(self, i):
-        image = Image.fromarray(self.pixels[self.indices[i]])
-        if self.targets is not None:
-            image = self.augment(image)
-            return T.functional.pil_to_tensor(image), self.targets[i]
-        return T.functional.pil_to_tensor(image)
-
-
-class CoralHead(nn.Module):
-    """One shared score and ordered biases initialized from training prevalence."""
-    def __init__(self, dim, targets):
-        super().__init__()
-        self.score = nn.Linear(dim, 1, bias=False)
-        bias = torch.logit(torch.as_tensor(targets).mean(0), eps=1e-4)
-        self.start = nn.Parameter(bias[:1].clone())
-        gaps = (bias[:-1] - bias[1:]).clamp(min=1e-3)
-        self.gaps = nn.Parameter(torch.expm1(gaps).log())
-
-    def forward(self, x):
-        offsets = torch.cat((self.start, self.start - F.softplus(self.gaps).cumsum(0)))
-        return self.score(x) + offsets
-
-
-def build_model(weights, targets):
-    init = EfficientNet_B0_Weights.DEFAULT if weights == "imagenet" else None
-    model = efficientnet_b0(weights=init)
-    if weights not in ("imagenet", "none"):
-        model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
-    model.classifier[1] = CoralHead(model.classifier[1].in_features, targets)
-    return model
-
-
-def main(args):
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    if not torch.cuda.is_available():
-        raise RuntimeError("Choose one available GPU via CUDA_VISIBLE_DEVICES")
-    device = torch.device("cuda:0")
-    amp = torch.cuda.is_bf16_supported()
-    print("Config", vars(args), "GPU", torch.cuda.get_device_name(device), "BF16", amp, flush=True)
-    output = Path(args.output)
-    output.mkdir(exist_ok=True, parents=True)
-    (output / "config.json").write_text(json.dumps(vars(args), indent=2))
-    pixels, rows, test = prepare(args.size, args.workers)
-    train, targets, val, truth = split_groups(rows, args.fold, args.seed, output)
-    print(f"Train groups {len(train)}, validation rows {len(val)}, test rows {len(test)}", flush=True)
-
-    def loader(indices, y=None):
-        return DataLoader(Retina(pixels, indices, y), batch_size=args.batch_size,
-                          shuffle=y is not None, num_workers=args.workers,
-                          persistent_workers=y is not None and args.workers > 0, pin_memory=True)
-
-    train_loader = loader(train, targets)
-    val_loader = loader(val)
-    model = build_model(args.weights, targets).to(device, memory_format=torch.channels_last)
-    optimizer = torch.optim.AdamW([{"params": model.features.parameters(), "lr": 1e-4},
-                                   {"params": model.classifier.parameters(), "lr": 1e-3}])
-    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
-    mean = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
-    std = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
-
-    def logits(images):
-        x = images.to(device, non_blocking=True, memory_format=torch.channels_last)
-        x = (x.float() / 255 - mean) / std
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
-            return model(x).float()
-
-    @torch.inference_mode()
-    def predict(batches):
-        model.eval()
-        return torch.cat([(logits(x) > 0).sum(1) for x in batches]).cpu().numpy()
-
-    best = -math.inf
-    with (output / "metrics.jsonl").open("w") as log:
-        for epoch in range(1, args.epochs + 1):
-            model.train()
-            start = time.monotonic()
-            losses = torch.zeros((), device=device)
-            for step, (images, y) in enumerate(train_loader, 1):
-                optimizer.zero_grad(set_to_none=True)
-                y = y.to(device, non_blocking=True)
-                loss = F.binary_cross_entropy_with_logits(logits(images), y, reduction="sum") / len(y)
-                loss.backward()
-                optimizer.step()
-                losses += loss.detach() * len(y)
-                if step == 1 or step % 25 == 0:
-                    print(f"epoch {epoch}/{args.epochs} step {step}/{len(train_loader)} "
-                          f"loss {loss.item():.4f}", flush=True)
-            schedule.step()
-            pred = predict(val_loader)
-            qwk = float(cohen_kappa_score(truth, pred, labels=list(range(5)), weights="quadratic"))
-            metrics = dict(epoch=epoch, loss=losses.item() / len(train), qwk=qwk,
-                           macro_f1=float(f1_score(truth, pred, average="macro", labels=list(range(5)),
-                                                   zero_division=0)),
-                           large_error=float(np.mean(np.abs(truth - pred) >= 2)),
-                           confusion=confusion_matrix(truth, pred, labels=list(range(5))).tolist(),
-                           seconds=round(time.monotonic() - start, 2))
-            line = json.dumps(metrics, allow_nan=False)
-            print(line, flush=True)
-            print(line, file=log, flush=True)
-            if qwk > best:
-                best = qwk
-                torch.save({"model": model.state_dict(), "epoch": epoch, "qwk": qwk,
-                            "args": vars(args)}, output / "best.tmp")
+    best = None
+    with (output / "metrics.jsonl").open("x") as log:
+        for epoch in range(1, cfg.epochs + 1):
+            t = time.monotonic()
+            loss = engine.train_epoch(train_loader, optimizer, cfg, epoch)
+            metrics, results = score(engine.predict(val_loader), val_rows, cfg.fusion)
+            record = dict(epoch=epoch, loss=loss, **metrics, seconds=round(time.monotonic() - t, 3))
+            print(json.dumps(record, allow_nan=False), file=log, flush=True)
+            print(
+                f"Epoch {epoch}: loss={loss:.4f} qwk={metrics['qwk']:.4f} "
+                f"macro_f1={metrics['macro_f1']:.4f}",
+                flush=True,
+            )
+            if best is None or record[cfg.metric] > best[cfg.metric]:
+                best = record
+                torch.save(
+                    {
+                        "model": engine.model.state_dict(),
+                        "args": cfg.to_dict(),
+                        "split_sha256": split_hash,
+                        "epoch": epoch,
+                        "qwk": best["qwk"],
+                    },
+                    output / "best.tmp",
+                )
                 (output / "best.tmp").replace(output / "best.pt")
-                save_csv(output / "validation.csv", ["id_code", "diagnosis", "prediction"],
-                         ((rows[i]["id_code"], y, p) for i, y, p in zip(val, truth, pred)))
+                write_rows(output / "validation.csv", results)
+            scheduler.step()
 
-    checkpoint = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
-    model.load_state_dict(checkpoint["model"])
-    pred = predict(loader(range(len(rows), len(rows) + len(test))))
-    if len(pred) != len(test) or not np.isin(pred, np.arange(5)).all():
-        raise ValueError("Invalid submission predictions")
-    save_csv(output / "submission.csv", ["id_code", "diagnosis"],
-             ((r["id_code"], p) for r, p in zip(test, pred)))
-    print(f"Done. Best epoch {checkpoint['epoch']}, QWK {best:.5f}, "
-          f"submitted locally to {output / 'submission.csv'} ({len(pred)} rows)", flush=True)
+    if cfg.fold is not None:
+        # Original --fold CLI produces a local submission as part of training.
+        state = torch.load(output / "best.pt", weights_only=True, map_location="cpu")
+        engine.model.load_state_dict(state["model"])
+        indices = range(len(rows), len(rows) + len(test))
+        preds = engine.predict(make_loader(cfg, device, pixels, indices))
+        save_submission(output, score(preds, test, cfg.fusion, labeled=False)[1])
+    summary = {
+        "best": best,
+        "elapsed": round(time.monotonic() - start, 2),
+        "peak_mib": torch.cuda.max_memory_allocated() / 2**20 if device.type == "cuda" else 0,
+    }
+    write_json(output / "summary.tmp", summary)
+    (output / "summary.tmp").replace(output / "summary.json")
+    print(f"Best epoch {best['epoch']} {cfg.metric}={best[cfg.metric]:.5f} in {output}")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--epochs", type=int, default=20)
-    parser.add_argument("--fold", type=int, choices=range(5), default=0)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--size", type=int, default=384)
-    parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--workers", type=int, default=8)
-    parser.add_argument("--weights", default="imagenet", help="imagenet, none, or torchvision B0 state_dict")
-    parser.add_argument("--output", default="outputs/coral_fold0")
-    options = parser.parse_args()
-    if options.epochs < 1:
-        parser.error("--epochs must be positive")
-    main(options)
+    run(*parse_run())

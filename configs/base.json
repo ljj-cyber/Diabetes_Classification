@@ -1,0 +1,18 @@
+{
+  "backbone": "efficientnet_b0",
+  "head": "coral",
+  "weights": "imagenet",
+  "labels": "soft",
+  "ce_weight": 0.5,
+  "fusion": 0.5,
+  "dropout": 0.2,
+  "lr": 0.0001,
+  "head_lr": 0.001,
+  "weight_decay": 0.01,
+  "size": 384,
+  "batch_size": 16,
+  "epochs": 20,
+  "workers": 8,
+  "metric": "qwk",
+  "seed": 42
+}

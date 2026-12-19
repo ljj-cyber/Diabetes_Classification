@@ -1,0 +1,6 @@
+{
+  "base": "base.json",
+  "prefix": "B4",
+  "fixed": {"head": "dual"},
+  "grid": {"seed": [43, 44]}
+}
